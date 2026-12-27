@@ -1,0 +1,677 @@
+// Copyright 2026 Takashi Toyoshima <toyoshim@gmail.com>. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+use jvsio_client::*;
+use jvsio_node::*;
+use jvsio_types::*;
+
+const K_CLIENT_ADDRESS: u8 = 0x01u8;
+
+fn setup() {
+    mock_reset();
+    jvsio_node_init(1u8);
+}
+
+fn set_raw_command(cmd: &[u8]) {
+    let sz: u16 = cmd.len() as u16;
+    for i in 0u16..sz {
+        mock_in_push(cmd[i]);
+    }
+}
+
+fn push_escaped(c: u8) {
+    if c == K_SYNC || c == K_MARKER {
+        mock_in_push(K_MARKER);
+        mock_in_push(c -% 1u8);
+    } else {
+        mock_in_push(c);
+    }
+}
+
+fn set_command(addr: u8, cmd: &[u8]) {
+    assert!(mock_in_empty());
+    let sz: u8 = cmd.len() as u8;
+    let mut sum: u8 = addr +% sz +% 1u8;
+    mock_in_push(K_SYNC);
+    push_escaped(addr);
+    push_escaped(sz +% 1u8);
+    for i in 0u8..sz {
+        let b: u8 = cmd[i as u16];
+        sum = sum +% b;
+        push_escaped(b);
+    }
+    push_escaped(sum);
+}
+
+fn retrieve_status(out_rep: &mut [u8], out_len: &mut u8) -> u8 {
+    assert!(MOCK_OUT_LEN >= 5u16);
+    assert!(MOCK_OUT_BUF[0] == K_SYNC);
+    assert!(MOCK_OUT_BUF[1] == K_HOST_ADDRESS);
+    let sz: u8 = MOCK_OUT_BUF[2];
+    let status: u8 = MOCK_OUT_BUF[3];
+    let mut sum: u8 = K_HOST_ADDRESS +% sz +% status;
+    let mut rlen: u8 = 0u8;
+    let end: u16 = MOCK_OUT_LEN -% 1u16;
+    for i in 4u16..end {
+        let b: u8 = MOCK_OUT_BUF[i];
+        out_rep[rlen as u16] = b;
+        rlen = rlen +% 1u8;
+        sum = sum +% b;
+    }
+    assert!(sum == MOCK_OUT_BUF[end]);
+    MOCK_OUT_LEN = 0u16;
+    *out_len = rlen;
+    status
+}
+
+fn setup_address() {
+    let cmd: [u8; 2] = [K_CMD_ADDRESS_SET, K_CLIENT_ADDRESS];
+    set_command(K_BROADCAST_ADDRESS, &cmd);
+    let prev_cmds: u8 = MOCK_CMD_COUNT;
+    jvsio_node_run(false);
+    assert!(MOCK_CMD_COUNT == prev_cmds);
+    assert!(MOCK_READY);
+
+    let mut rep: [u8; 16] = [0u8; 16];
+    let mut rlen: u8 = 0u8;
+    let status: u8 = retrieve_status(&mut rep, &mut rlen);
+    assert!(status == 0x01u8);
+    assert!(rlen == 1u8);
+    assert!(rep[0] == 0x01u8);
+}
+
+#[test]
+fn test_do_nothing() {
+    setup();
+    jvsio_node_run(false);
+    assert!(MOCK_CMD_COUNT == 0u8);
+}
+
+#[test]
+fn test_reset() {
+    setup();
+    MOCK_READY = true;
+    assert!(MOCK_READY);
+
+    let cmd: [u8; 2] = [K_CMD_RESET, 0xD9u8];
+    set_command(K_BROADCAST_ADDRESS, &cmd);
+
+    jvsio_node_run(false);
+    assert!(mock_in_empty());
+    assert!(MOCK_CMD_COUNT == 1u8);
+    assert!(MOCK_CMD_DATA[0] == K_CMD_RESET);
+    assert!(MOCK_CMD_LEN[0] == 2u8);
+    assert!(MOCK_CMD_COMMIT[0]);
+    assert!(!MOCK_READY);
+    assert!(mock_out_empty());
+}
+
+#[test]
+fn test_address_set() {
+    setup();
+    assert!(!MOCK_READY);
+
+    let addr_cmd: [u8; 2] = [K_CMD_ADDRESS_SET, K_CLIENT_ADDRESS];
+    set_command(K_BROADCAST_ADDRESS, &addr_cmd);
+
+    jvsio_node_run(false);
+    assert!(mock_in_empty());
+    assert!(MOCK_CMD_COUNT == 0u8);
+    assert!(MOCK_READY);
+
+    let mut rep: [u8; 16] = [0u8; 16];
+    let mut rlen: u8 = 0u8;
+    let status: u8 = retrieve_status(&mut rep, &mut rlen);
+    assert!(status == 0x01u8);
+    assert!(rlen == 1u8);
+    assert!(rep[0] == 0x01u8);
+
+    // Reset to a different address should be ignored.
+    let reset_cmd: [u8; 2] = [K_CMD_RESET, 0xD9u8];
+    set_command(0x02u8, &reset_cmd);
+    jvsio_node_run(false);
+    assert!(MOCK_READY);
+
+    // Reset to the node address should be handled.
+    set_command(K_CLIENT_ADDRESS, &reset_cmd);
+    jvsio_node_run(false);
+    assert!(!MOCK_READY);
+}
+
+#[test]
+fn test_address_set_needs_checksum() {
+    setup();
+    assert!(!MOCK_READY);
+
+    let addr_cmd: [u8; 2] = [K_CMD_ADDRESS_SET, K_CLIENT_ADDRESS];
+    set_command(K_BROADCAST_ADDRESS, &addr_cmd);
+
+    jvsio_node_run(true);
+    assert!(mock_in_empty());
+    assert!(MOCK_CMD_COUNT == 0u8);
+    assert!(MOCK_READY);
+
+    let mut rep: [u8; 16] = [0u8; 16];
+    let mut rlen: u8 = 0u8;
+    let status: u8 = retrieve_status(&mut rep, &mut rlen);
+    assert!(status == 0x01u8);
+    assert!(rlen == 1u8);
+    assert!(rep[0] == 0x01u8);
+}
+
+#[test]
+fn test_sum_error() {
+    setup();
+    setup_address();
+
+    let raw: [u8; 7] = [0xE0u8, 0x01u8, 0x04u8, 0x32u8, 0x01u8, 0x20u8, 0x00u8];
+    set_raw_command(&raw);
+
+    jvsio_node_run(false);
+    assert!(mock_in_empty());
+    assert!(MOCK_CMD_COUNT == 0u8);
+
+    let mut rep: [u8; 16] = [0u8; 16];
+    let mut rlen: u8 = 0u8;
+    let status: u8 = retrieve_status(&mut rep, &mut rlen);
+    assert!(status == 0x03u8);
+    assert!(rlen == 0u8);
+}
+
+#[test]
+fn test_multi_packets() {
+    setup();
+    setup_address();
+
+    let cmd: [u8; 2] = [0x21u8, 0x02u8];
+    set_command(K_CLIENT_ADDRESS, &cmd);
+    let r: [u8; 2] = [K_REPORT_OK, 0x01u8];
+    mock_push_report(&r);
+    assert!(mock_out_empty());
+
+    jvsio_node_run(false);
+    assert!(mock_in_empty());
+    assert!(!mock_out_empty());
+    assert!(MOCK_CMD_COUNT == 1u8);
+    assert!(MOCK_CMD_LEN[0] == 2u8);
+    assert!(MOCK_CMD_DATA[0] == 0x21u8);
+
+    let mut rep: [u8; 16] = [0u8; 16];
+    let mut rlen: u8 = 0u8;
+    let status: u8 = retrieve_status(&mut rep, &mut rlen);
+    assert!(status == 0x01u8);
+    assert!(rlen == 2u8);
+    assert!(mock_out_empty());
+
+    jvsio_node_run(false);
+    assert!(MOCK_CMD_COUNT == 1u8);
+    assert!(mock_out_empty());
+}
+
+#[test]
+fn test_namco_70_18_50_4c_14() {
+    setup();
+    setup_address();
+
+    let cmd: [u8; 12] = [
+        K_CMD_NAMCO, 0x18u8, 0x50u8, 0x4Cu8, 0x14u8, 0xD0u8,
+        0x3Bu8, 0x57u8, 0x69u8, 0x6Eu8, 0x41u8, 0x72u8,
+    ];
+    set_command(K_CLIENT_ADDRESS, &cmd);
+    jvsio_node_run(false);
+    assert!(mock_in_empty());
+    assert!(MOCK_CMD_COUNT == 1u8);
+    assert!(MOCK_CMD_LEN[0] == 12u8);
+    assert!(MOCK_CMD_DATA[0] == K_CMD_NAMCO);
+    assert!(MOCK_CMD_DATA[1] == 0x18u8);
+    assert!(MOCK_CMD_DATA[2] == 0x50u8);
+    assert!(MOCK_CMD_DATA[3] == 0x4Cu8);
+    assert!(MOCK_CMD_DATA[4] == 0x14u8);
+    assert!(MOCK_CMD_COMMIT[0]);
+
+    let mut rep: [u8; 16] = [0u8; 16];
+    let mut rlen: u8 = 0u8;
+    let status: u8 = retrieve_status(&mut rep, &mut rlen);
+    assert!(status == 0x02u8);
+    assert!(rlen == 0u8);
+}
+
+#[test]
+fn test_namco_70_18_50_4c_02() {
+    setup();
+    setup_address();
+
+    let cmd: [u8; 7] = [K_CMD_NAMCO, 0x18u8, 0x50u8, 0x4Cu8, 0x02u8, 0x0Eu8, 0x10u8];
+    set_command(K_CLIENT_ADDRESS, &cmd);
+    let r: [u8; 2] = [K_REPORT_OK, 0x01u8];
+    mock_push_report(&r);
+    jvsio_node_run(false);
+    assert!(mock_in_empty());
+    assert!(MOCK_CMD_COUNT == 1u8);
+    assert!(MOCK_CMD_LEN[0] == 7u8);
+    assert!(MOCK_CMD_DATA[0] == K_CMD_NAMCO);
+    assert!(MOCK_CMD_DATA[1] == 0x18u8);
+    assert!(MOCK_CMD_DATA[2] == 0x50u8);
+    assert!(MOCK_CMD_DATA[3] == 0x4Cu8);
+    assert!(MOCK_CMD_DATA[4] == 0x02u8);
+    assert!(MOCK_CMD_COMMIT[0]);
+
+    let mut rep: [u8; 16] = [0u8; 16];
+    let mut rlen: u8 = 0u8;
+    let status: u8 = retrieve_status(&mut rep, &mut rlen);
+    assert!(status == 0x01u8);
+    assert!(rlen == 2u8);
+    assert!(rep[0] == 0x01u8 && rep[1] == 0x01u8);
+}
+
+#[test]
+fn test_namco_70_18_50_4c_80() {
+    setup();
+    setup_address();
+
+    let cmd: [u8; 6] = [K_CMD_NAMCO, 0x18u8, 0x50u8, 0x4Cu8, 0x80u8, 0x08u8];
+    set_command(K_CLIENT_ADDRESS, &cmd);
+    let r: [u8; 2] = [K_REPORT_OK, 0x01u8];
+    mock_push_report(&r);
+    jvsio_node_run(false);
+    assert!(mock_in_empty());
+    assert!(MOCK_CMD_COUNT == 1u8);
+    assert!(MOCK_CMD_LEN[0] == 6u8);
+    assert!(MOCK_CMD_DATA[0] == K_CMD_NAMCO);
+    assert!(MOCK_CMD_DATA[1] == 0x18u8);
+    assert!(MOCK_CMD_DATA[2] == 0x50u8);
+    assert!(MOCK_CMD_DATA[3] == 0x4Cu8);
+    assert!(MOCK_CMD_DATA[4] == 0x80u8);
+    assert!(MOCK_CMD_COMMIT[0]);
+
+    let mut rep: [u8; 16] = [0u8; 16];
+    let mut rlen: u8 = 0u8;
+    let status: u8 = retrieve_status(&mut rep, &mut rlen);
+    assert!(status == 0x01u8);
+    assert!(rlen == 2u8);
+    assert!(rep[0] == 0x01u8 && rep[1] == 0x01u8);
+}
+
+#[test]
+fn test_namco_70_04_70_02() {
+    setup();
+    setup_address();
+
+    let cmd: [u8; 4] = [K_CMD_NAMCO, 0x04u8, 0x70u8, 0x02u8];
+    set_command(K_CLIENT_ADDRESS, &cmd);
+    let r: [u8; 2] = [K_REPORT_OK, 0x01u8];
+    mock_push_report(&r);
+    jvsio_node_run(false);
+    assert!(mock_in_empty());
+    assert!(MOCK_CMD_COUNT == 1u8);
+    assert!(MOCK_CMD_LEN[0] == 4u8);
+    assert!(MOCK_CMD_DATA[0] == K_CMD_NAMCO);
+    assert!(MOCK_CMD_DATA[1] == 0x04u8);
+    assert!(MOCK_CMD_DATA[2] == 0x70u8);
+    assert!(MOCK_CMD_DATA[3] == 0x02u8);
+    assert!(MOCK_CMD_COMMIT[0]);
+
+    let mut rep: [u8; 16] = [0u8; 16];
+    let mut rlen: u8 = 0u8;
+    let status: u8 = retrieve_status(&mut rep, &mut rlen);
+    assert!(status == 0x01u8);
+    assert!(rlen == 2u8);
+    assert!(rep[0] == 0x01u8 && rep[1] == 0x01u8);
+}
+
+#[test]
+fn test_multi_command_with_unknown_to_library() {
+    setup();
+    setup_address();
+
+    let cmd: [u8; 5] = [0x32u8, 0x01u8, 0x20u8, 0x80u8, 0x00u8];
+    set_command(K_CLIENT_ADDRESS, &cmd);
+    let r: [u8; 2] = [K_REPORT_OK, 0x01u8];
+    mock_push_report(&r);
+    jvsio_node_run(false);
+    assert!(mock_in_empty());
+    assert!(MOCK_CMD_COUNT == 1u8);
+    assert!(MOCK_CMD_LEN[0] == 3u8);
+    assert!(MOCK_CMD_DATA[0] == 0x32u8);
+}
+
+#[test]
+fn test_multi_command_with_unknown_to_client() {
+    setup();
+    setup_address();
+
+    let cmd: [u8; 6] = [0x21u8, 0x02u8, 0x22u8, 0x04u8, 0x25u8, 0x01u8];
+    set_command(K_CLIENT_ADDRESS, &cmd);
+    let r: [u8; 2] = [K_REPORT_OK, 0x01u8];
+    mock_push_report(&r);
+    jvsio_node_run(false);
+    assert!(mock_in_empty());
+    assert!(MOCK_CMD_COUNT == 2u8);
+    assert!(MOCK_CMD_LEN[0] == 2u8);
+    assert!(MOCK_CMD_DATA[0] == 0x21u8);
+    assert!(MOCK_CMD_LEN[1] == 2u8);
+    assert!(MOCK_CMD_DATA[16] == 0x22u8);
+}
+
+#[test]
+fn test_multi_command() {
+    setup();
+    setup_address();
+
+    let cmd: [u8; 12] = [
+        0x32u8, 0x01u8, 0x20u8, 0x20u8, 0x02u8, 0x02u8,
+        0x21u8, 0x02u8, 0x22u8, 0x04u8, 0x25u8, 0x01u8,
+    ];
+    set_command(K_CLIENT_ADDRESS, &cmd);
+    let r: [u8; 2] = [K_REPORT_OK, 0x01u8];
+    for _i in 0u8..5u8 {
+        mock_push_report(&r);
+    }
+    jvsio_node_run(false);
+    assert!(mock_in_empty());
+    assert!(MOCK_CMD_COUNT == 5u8);
+    assert!(MOCK_CMD_LEN[0] == 3u8 && MOCK_CMD_DATA[0] == 0x32u8);
+    assert!(MOCK_CMD_LEN[1] == 3u8 && MOCK_CMD_DATA[16] == 0x20u8);
+    assert!(MOCK_CMD_LEN[2] == 2u8 && MOCK_CMD_DATA[32] == 0x21u8);
+    assert!(MOCK_CMD_LEN[3] == 2u8 && MOCK_CMD_DATA[48] == 0x22u8);
+    assert!(MOCK_CMD_LEN[4] == 2u8 && MOCK_CMD_DATA[64] == 0x25u8);
+}
+
+#[test]
+fn test_multi_command_with_speculation() {
+    setup();
+    setup_address();
+
+    let cmd: [u8; 5] = [0x21u8, 0x02u8, 0x20u8, 0x02u8, 0x02u8];
+    set_command(K_CLIENT_ADDRESS, &cmd);
+    let r1: [u8; 5] = [K_REPORT_OK, 0x00u8, 0x01u8, 0x00u8, 0x00u8];
+    let r2: [u8; 5] = [K_REPORT_OK, 0x12u8, 0x34u8, 0x56u8, 0x78u8];
+    mock_push_report(&r1);
+    mock_push_report(&r2);
+    jvsio_node_run(true);
+    assert!(mock_in_empty());
+    assert!(MOCK_CMD_COUNT == 2u8);
+    assert!(MOCK_CMD_LEN[0] == 2u8 && MOCK_CMD_DATA[0] == 0x21u8);
+    assert!(MOCK_CMD_LEN[1] == 3u8 && MOCK_CMD_DATA[16] == 0x20u8);
+}
+
+#[test]
+fn test_partial_command_verified() {
+    setup();
+    setup_address();
+
+    let r: [u8; 2] = [K_REPORT_OK, 0x01u8];
+    for _i in 0u8..5u8 {
+        mock_push_report(&r);
+    }
+
+    let c1: [u8; 4] = [0xE0u8, 0x01u8, 0x0Du8, 0x32u8];
+    let c2: [u8; 5] = [0x01u8, 0x20u8, 0x20u8, 0x02u8, 0x02u8];
+    let c3: [u8; 3] = [0x21u8, 0x02u8, 0x22u8];
+    let c4: [u8; 4] = [0x04u8, 0x25u8, 0x01u8, 0xF4u8];
+
+    set_raw_command(&c1);
+    jvsio_node_run(false);
+    assert!(mock_in_empty());
+    assert!(MOCK_CMD_COUNT == 0u8);
+
+    set_raw_command(&c2);
+    jvsio_node_run(false);
+    assert!(mock_in_empty());
+    assert!(MOCK_CMD_COUNT == 0u8);
+
+    set_raw_command(&c3);
+    jvsio_node_run(false);
+    assert!(mock_in_empty());
+    assert!(MOCK_CMD_COUNT == 0u8);
+
+    set_raw_command(&c4);
+    jvsio_node_run(false);
+    assert!(mock_in_empty());
+    assert!(MOCK_CMD_COUNT == 5u8);
+    assert!(MOCK_CMD_LEN[0] == 3u8 && MOCK_CMD_DATA[0] == 0x32u8);
+    assert!(MOCK_CMD_LEN[1] == 3u8 && MOCK_CMD_DATA[16] == 0x20u8);
+    assert!(MOCK_CMD_LEN[2] == 2u8 && MOCK_CMD_DATA[32] == 0x21u8);
+    assert!(MOCK_CMD_LEN[3] == 2u8 && MOCK_CMD_DATA[48] == 0x22u8);
+    assert!(MOCK_CMD_LEN[4] == 2u8 && MOCK_CMD_DATA[64] == 0x25u8);
+}
+
+#[test]
+fn test_partial_command_speculative() {
+    setup();
+    setup_address();
+
+    let r: [u8; 1] = [K_REPORT_OK];
+    for _i in 0u8..5u8 {
+        mock_push_report(&r);
+    }
+
+    let c1: [u8; 4] = [0xE0u8, 0x01u8, 0x0Du8, 0x32u8];
+    let c2: [u8; 5] = [0x01u8, 0x20u8, 0x20u8, 0x02u8, 0x02u8];
+    let c3: [u8; 3] = [0x21u8, 0x02u8, 0x22u8];
+    let c4: [u8; 3] = [0x04u8, 0x25u8, 0x01u8];
+    let c5: [u8; 1] = [0xF4u8];
+
+    set_raw_command(&c1);
+    jvsio_node_run(true);
+    assert!(mock_in_empty());
+    assert!(MOCK_CMD_COUNT == 0u8);
+
+    set_raw_command(&c2);
+    jvsio_node_run(true);
+    assert!(mock_in_empty());
+    assert!(MOCK_CMD_COUNT == 2u8);
+
+    set_raw_command(&c3);
+    jvsio_node_run(true);
+    assert!(mock_in_empty());
+    assert!(MOCK_CMD_COUNT == 3u8);
+
+    set_raw_command(&c4);
+    jvsio_node_run(true);
+    assert!(mock_in_empty());
+    assert!(MOCK_CMD_COUNT == 4u8);
+
+    set_raw_command(&c5);
+    jvsio_node_run(true);
+    assert!(mock_in_empty());
+    assert!(MOCK_CMD_COUNT == 5u8);
+
+    assert!(MOCK_CMD_LEN[0] == 3u8 && MOCK_CMD_DATA[0] == 0x32u8 && !MOCK_CMD_COMMIT[0]);
+    assert!(MOCK_CMD_LEN[1] == 3u8 && MOCK_CMD_DATA[16] == 0x20u8 && !MOCK_CMD_COMMIT[1]);
+    assert!(MOCK_CMD_LEN[2] == 2u8 && MOCK_CMD_DATA[32] == 0x21u8 && !MOCK_CMD_COMMIT[2]);
+    assert!(MOCK_CMD_LEN[3] == 2u8 && MOCK_CMD_DATA[48] == 0x22u8 && !MOCK_CMD_COMMIT[3]);
+    assert!(MOCK_CMD_LEN[4] == 2u8 && MOCK_CMD_DATA[64] == 0x25u8 && MOCK_CMD_COMMIT[4]);
+
+    let mut rep: [u8; 16] = [0u8; 16];
+    let mut rlen: u8 = 0u8;
+    let status: u8 = retrieve_status(&mut rep, &mut rlen);
+    assert!(status == 0x01u8);
+    assert!(rlen == 5u8);
+}
+
+#[test]
+fn test_standard_rev_and_main_id_commands() {
+    setup();
+    setup_address();
+
+    let cmd: [u8; 10] = [
+        K_CMD_COMMAND_REV,
+        K_CMD_JV_REV,
+        K_CMD_PROTOCOL_VER,
+        K_CMD_MAIN_ID, b'A', b'B', 0x00u8,
+        K_CMD_RETRY,
+        K_CMD_COMM_SUP,
+        K_CMD_RETRY,
+    ];
+    set_command(K_CLIENT_ADDRESS, &cmd);
+    jvsio_node_run(false);
+    assert!(mock_in_empty());
+    assert!(MOCK_CMD_COUNT == 0u8);
+
+    let mut rep: [u8; 16] = [0u8; 16];
+    let mut rlen: u8 = 0u8;
+    let status: u8 = retrieve_status(&mut rep, &mut rlen);
+    assert!(status == 0x01u8);
+    // CmdRev(1,0x13) + JvRev(1,0x30) + ProtoVer(1,0x10) + MainId(1) + CommSup(1,0x01) = 9 bytes
+    assert!(rlen == 9u8);
+    assert!(rep[0] == K_REPORT_OK && rep[1] == 0x13u8);
+    assert!(rep[2] == K_REPORT_OK && rep[3] == 0x30u8);
+    assert!(rep[4] == K_REPORT_OK && rep[5] == 0x10u8);
+    assert!(rep[6] == K_REPORT_OK);
+    assert!(rep[7] == K_REPORT_OK && rep[8] == 0x01u8);
+}
+
+#[test]
+fn test_jvs_dash_comm_sup_and_chg() {
+    setup();
+    MOCK_SUPPORT_3M = true;
+    setup_address();
+
+    let cmd_query: [u8; 2] = [K_CMD_PROTOCOL_VER, K_CMD_COMM_SUP];
+    set_command(K_CLIENT_ADDRESS, &cmd_query);
+    jvsio_node_run(false);
+
+    let mut rep: [u8; 16] = [0u8; 16];
+    let mut rlen: u8 = 0u8;
+    let status: u8 = retrieve_status(&mut rep, &mut rlen);
+    assert!(status == 0x01u8);
+    assert!(rlen == 4u8);
+    assert!(rep[0] == K_REPORT_OK && rep[1] == 0x20u8); // JVS Dash capable
+    assert!(rep[2] == K_REPORT_OK && rep[3] == 0x05u8); // 115200 (1) | 3M (4)
+
+    let cmd_chg: [u8; 2] = [K_CMD_COMM_CHG, 2u8];
+    set_command(K_BROADCAST_ADDRESS, &cmd_chg);
+    jvsio_node_run(false);
+    assert!(MOCK_COMM_MODE == JvsCommSupMode::Mode3M);
+}
+
+#[test]
+fn test_address_set_ignored_when_downstream_not_ready() {
+    setup();
+    MOCK_DOWNSTREAM_READY = false;
+
+    let addr_cmd: [u8; 2] = [K_CMD_ADDRESS_SET, K_CLIENT_ADDRESS];
+    set_command(K_BROADCAST_ADDRESS, &addr_cmd);
+    jvsio_node_run(false);
+    assert!(mock_in_empty());
+    assert!(!MOCK_READY);
+    assert!(mock_out_empty());
+}
+
+#[test]
+fn test_multi_node_address_and_routing() {
+    mock_reset();
+    jvsio_node_init(2u8);
+
+    // Assign 1st node (address 0x01): sense should remain NOT ready
+    let addr1: [u8; 2] = [K_CMD_ADDRESS_SET, 0x01u8];
+    set_command(K_BROADCAST_ADDRESS, &addr1);
+    jvsio_node_run(false);
+    assert!(!MOCK_READY);
+    let mut rep: [u8; 16] = [0u8; 16];
+    let mut rlen: u8 = 0u8;
+    assert!(retrieve_status(&mut rep, &mut rlen) == 0x01u8);
+
+    // Assign 2nd node (address 0x02): sense becomes ready
+    let addr2: [u8; 2] = [K_CMD_ADDRESS_SET, 0x02u8];
+    set_command(K_BROADCAST_ADDRESS, &addr2);
+    jvsio_node_run(false);
+    assert!(MOCK_READY);
+    assert!(retrieve_status(&mut rep, &mut rlen) == 0x01u8);
+
+    // Command to 0x01 routes to node 0; command to 0x02 routes to node 1
+    let r: [u8; 1] = [K_REPORT_OK];
+    mock_push_report(&r);
+    mock_push_report(&r);
+    let sw_cmd: [u8; 3] = [K_CMD_SW_INPUT, 1u8, 2u8];
+    set_command(0x01u8, &sw_cmd);
+    jvsio_node_run(false);
+    assert!(retrieve_status(&mut rep, &mut rlen) == 0x01u8);
+
+    set_command(0x02u8, &sw_cmd);
+    jvsio_node_run(false);
+    assert!(retrieve_status(&mut rep, &mut rlen) == 0x01u8);
+
+    assert!(MOCK_CMD_COUNT == 2u8);
+    assert!(MOCK_CMD_NODE[0] == 0u8);
+    assert!(MOCK_CMD_NODE[1] == 1u8);
+}
+
+#[test]
+fn test_speculative_sum_error_triggers_rollback() {
+    setup();
+    setup_address();
+
+    let r: [u8; 1] = [K_REPORT_OK];
+    mock_push_report(&r);
+    mock_push_report(&r);
+
+    // Two commands [0x21, 0x02] and [0x22, 0x04] with deliberately wrong checksum 0x00
+    let raw: [u8; 8] = [0xE0u8, 0x01u8, 0x05u8, 0x21u8, 0x02u8, 0x22u8, 0x04u8, 0x00u8];
+    set_raw_command(&raw);
+    jvsio_node_run(true);
+
+    // First command executed speculatively (commit=false), then bad checksum triggered rollback
+    assert!(MOCK_CMD_COUNT == 1u8);
+    assert!(!MOCK_CMD_COMMIT[0]);
+    assert!(MOCK_ROLLBACK_COUNT == 1u8);
+
+    let mut rep: [u8; 16] = [0u8; 16];
+    let mut rlen: u8 = 0u8;
+    let status: u8 = retrieve_status(&mut rep, &mut rlen);
+    assert!(status == 0x03u8);
+    assert!(rlen == 0u8);
+}
+
+#[test]
+fn test_escaped_sync_and_marker_in_response() {
+    setup();
+    setup_address();
+
+    let cmd: [u8; 2] = [K_CMD_ANALOG_INPUT, 1u8];
+    let r: [u8; 3] = [K_REPORT_OK, K_SYNC, K_MARKER];
+    mock_push_report(&r);
+    MOCK_RAW_OUT_COUNT = 0u16;
+    set_command(K_CLIENT_ADDRESS, &cmd);
+    jvsio_node_run(false);
+
+    // Raw bytes must include 2 extra K_MARKER escape bytes for K_SYNC and K_MARKER
+    // Unescaped: SYNC + addr(1) + size(1) + status(1) + report(3) + sum(1) = 8 bytes
+    // Escaped: at least 10 bytes (more if sum itself is SYNC/MARKER)
+    assert!(MOCK_RAW_OUT_COUNT >= 10u16);
+
+    let mut rep: [u8; 16] = [0u8; 16];
+    let mut rlen: u8 = 0u8;
+    let status: u8 = retrieve_status(&mut rep, &mut rlen);
+    assert!(status == 0x01u8);
+    assert!(rlen == 3u8);
+    assert!(rep[0] == K_REPORT_OK && rep[1] == K_SYNC && rep[2] == K_MARKER);
+}
+
+#[test]
+fn test_variable_length_output_commands() {
+    setup();
+    setup_address();
+
+    // AnalogOutput(1 ch -> 2 bytes payload = 4 bytes total) + CharacterOutput(3 chars -> 5 bytes total)
+    let cmd: [u8; 9] = [
+        K_CMD_ANALOG_OUTPUT, 1u8, 0x12u8, 0x34u8,
+        K_CMD_CHARACTER_OUTPUT, 3u8, b'H', b'i', b'!',
+    ];
+    let r: [u8; 1] = [K_REPORT_OK];
+    mock_push_report(&r);
+    mock_push_report(&r);
+    set_command(K_CLIENT_ADDRESS, &cmd);
+    jvsio_node_run(false);
+
+    assert!(MOCK_CMD_COUNT == 2u8);
+    assert!(MOCK_CMD_LEN[0] == 4u8 && MOCK_CMD_DATA[0] == K_CMD_ANALOG_OUTPUT);
+    assert!(MOCK_CMD_LEN[1] == 5u8 && MOCK_CMD_DATA[16] == K_CMD_CHARACTER_OUTPUT);
+
+    let mut rep: [u8; 16] = [0u8; 16];
+    let mut rlen: u8 = 0u8;
+    assert!(retrieve_status(&mut rep, &mut rlen) == 0x01u8);
+    assert!(rlen == 2u8);
+}

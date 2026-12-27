@@ -1,0 +1,24 @@
+name: Aun CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  aun-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Aun CLI
+        run: make compiler
+
+      - name: Run unit tests (aun test)
+        run: make test

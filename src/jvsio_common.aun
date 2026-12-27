@@ -1,0 +1,227 @@
+// Copyright 2026 Takashi Toyoshima <toyoshim@gmail.com>. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+use jvsio_client::*;
+use jvsio_types::*;
+
+pub static mut JVS_RX_DATA: [u8; 256] = [0u8; 256];
+pub static mut JVS_RX_SIZE: u8 = 0u8;
+pub static mut JVS_RX_READ_PTR: u8 = 0u8;
+pub static mut JVS_RX_RECEIVING: bool = false;
+pub static mut JVS_RX_ESCAPING: bool = false;
+pub static mut JVS_RX_AVAILABLE: bool = false;
+pub static mut JVS_RX_ERROR: bool = false;
+
+pub static mut JVS_NODES: u8 = 1u8;
+pub static mut JVS_ADDRESS: [u8; 2] = [K_BROADCAST_ADDRESS, K_BROADCAST_ADDRESS];
+pub static mut JVS_DOWNSTREAM_READY: bool = false;
+
+pub fn jvsio_match_address() -> bool {
+    let addr: u8 = JVS_RX_DATA[0];
+    for i in 0u8..JVS_NODES {
+        if addr == JVS_ADDRESS[i as u16] {
+            return true;
+        }
+    }
+    false
+}
+
+pub const K_CMD_SIZE_UNKNOWN: u8 = 0xFFu8;
+
+pub fn jvsio_get_command_size(base: u8, len: u8) -> u8 {
+    let cmd: u8 = JVS_RX_DATA[base as u16];
+    match cmd {
+        K_CMD_RESET | K_CMD_ADDRESS_SET => 2u8,
+        K_CMD_IO_ID | K_CMD_COMMAND_REV | K_CMD_JV_REV | K_CMD_PROTOCOL_VER | K_CMD_FUNCTION_CHECK => 1u8,
+        K_CMD_MAIN_ID => {
+            // Null-terminated string starting at base + 1
+            let mut sz: u8 = 2u8;
+            let mut i: u8 = 1u8;
+            while i < len && JVS_RX_DATA[(base +% i) as u16] != 0u8 {
+                sz = sz +% 1u8;
+                i = i +% 1u8;
+            }
+            if JVS_RX_DATA[(base +% (sz -% 1u8)) as u16] != 0u8 {
+                0u8 // data is incomplete
+            } else {
+                sz
+            }
+        }
+        K_CMD_SW_INPUT => 3u8,
+        K_CMD_COIN_INPUT | K_CMD_ANALOG_INPUT | K_CMD_ROTARY_INPUT => 2u8,
+        K_CMD_KEY_CODE_INPUT => 1u8,
+        K_CMD_SCREEN_POSITION_INPUT => 2u8,
+        K_CMD_RETRY => 1u8,
+        K_CMD_COIN_SUB | K_CMD_COIN_ADD => 4u8,
+        K_CMD_DRIVER_OUTPUT => if len < 2u8 { 0u8 } else { JVS_RX_DATA[(base +% 1u8) as u16] +% 2u8 },
+        K_CMD_ANALOG_OUTPUT => if len < 2u8 { 0u8 } else { (JVS_RX_DATA[(base +% 1u8) as u16] *% 2u8) +% 2u8 },
+        K_CMD_CHARACTER_OUTPUT => if len < 2u8 { 0u8 } else { JVS_RX_DATA[(base +% 1u8) as u16] +% 2u8 },
+        K_CMD_NAMCO => {
+            if len < 2u8 {
+                0u8
+            } else {
+                let sub: u8 = JVS_RX_DATA[(base +% 1u8) as u16];
+                if sub == 0x04u8 {
+                    4u8
+                } else if sub == 0x18u8 {
+                    if len < 5u8 {
+                        0u8
+                    } else {
+                        match JVS_RX_DATA[(base +% 4u8) as u16] {
+                            0x02u8 => 7u8,
+                            0x14u8 => 12u8,
+                            0x80u8 => 6u8,
+                            _ => K_CMD_SIZE_UNKNOWN,
+                        }
+                    }
+                } else {
+                    K_CMD_SIZE_UNKNOWN
+                }
+            }
+        }
+        K_CMD_COMM_SUP => 1u8,
+        K_CMD_COMM_CHG => 2u8,
+        _ => K_CMD_SIZE_UNKNOWN,
+    }
+}
+
+fn write_escaped_byte(data: u8) {
+    if data == K_MARKER || data == K_SYNC {
+        jvsio_client_send(K_MARKER);
+        jvsio_client_send(data -% 1u8);
+    } else {
+        jvsio_client_send(data);
+    }
+}
+
+pub fn jvsio_send_packet() {
+    jvsio_client_send(K_SYNC);
+    let mut sum: u8 = 0u8;
+    let last: u8 = JVS_TX_DATA[1];
+    let mut i: u8 = 0u8;
+    loop {
+        let b: u8 = JVS_TX_DATA[i as u16];
+        sum = sum +% b;
+        write_escaped_byte(b);
+        if i == last {
+            break;
+        }
+        i = i +% 1u8;
+    }
+    write_escaped_byte(sum);
+    jvsio_client_will_receive();
+}
+
+pub fn jvsio_push_overflow_status() {
+    JVS_TX_DATA[0] = K_HOST_ADDRESS;
+    JVS_TX_DATA[1] = 2u8;
+    JVS_TX_DATA[2] = 0x04u8;
+}
+
+pub fn jvsio_push_unknown_command_status() {
+    if JVS_TX_REPORT_SIZE > 253u8 {
+        jvsio_push_overflow_status();
+        return;
+    }
+    JVS_TX_DATA[0] = K_HOST_ADDRESS;
+    JVS_TX_DATA[1] = 2u8 +% JVS_TX_REPORT_SIZE;
+    JVS_TX_DATA[2] = 0x02u8;
+}
+
+// If `speculative` is true, `JVS_RX_AVAILABLE` is set to true when a command is
+// ready to process speculatively. If `JVS_RX_RECEIVING` is still true, the packet
+// isn't verified yet. `JVS_RX_RECEIVING` is set to false for the last command.
+// Caller should set `JVS_RX_AVAILABLE` to false after processing the command.
+pub fn jvsio_receive(speculative: bool) {
+    while jvsio_client_is_data_available() {
+        let data: u8 = jvsio_client_receive();
+        if data == K_SYNC {
+            JVS_RX_SIZE = 0u8;
+            JVS_RX_READ_PTR = 2u8;
+            JVS_RX_RECEIVING = true;
+            JVS_RX_AVAILABLE = false;
+            JVS_RX_ESCAPING = false;
+            JVS_RX_ERROR = false;
+            JVS_TX_REPORT_SIZE = 0u8;
+            JVS_DOWNSTREAM_READY = jvsio_client_is_sense_ready();
+            continue;
+        }
+        if !JVS_RX_RECEIVING {
+            continue;
+        }
+        if data == K_MARKER {
+            JVS_RX_ESCAPING = true;
+            continue;
+        }
+        if JVS_RX_ESCAPING {
+            JVS_RX_DATA[JVS_RX_SIZE as u16] = data +% 1u8;
+            JVS_RX_SIZE = JVS_RX_SIZE +% 1u8;
+            JVS_RX_ESCAPING = false;
+        } else {
+            JVS_RX_DATA[JVS_RX_SIZE as u16] = data;
+            JVS_RX_SIZE = JVS_RX_SIZE +% 1u8;
+        }
+    }
+    if !JVS_RX_RECEIVING {
+        return;
+    }
+    if JVS_RX_SIZE < 2u8 {
+        return;
+    }
+    if JVS_RX_DATA[0] != K_BROADCAST_ADDRESS && !jvsio_match_address() {
+        // Ignore packets for other nodes.
+        JVS_RX_RECEIVING = false;
+        return;
+    }
+    if JVS_RX_SIZE == JVS_RX_READ_PTR {
+        // No data.
+        return;
+    }
+    if speculative {
+        // Speculatively handle receiving commands.
+        let command_size: u8 = jvsio_get_command_size(JVS_RX_READ_PTR, JVS_RX_SIZE -% JVS_RX_READ_PTR);
+        if command_size == K_CMD_SIZE_UNKNOWN {
+            // Contain an unknown command. Reply with the error status and ignore the whole packet.
+            JVS_RX_RECEIVING = false;
+            jvsio_push_unknown_command_status();
+            return;
+        }
+        let end_pos: u16 = (JVS_RX_READ_PTR as u16) +% (command_size as u16);
+        if command_size == 0u8 || end_pos > (JVS_RX_SIZE as u16) {
+            // No command is ready to process.
+            return;
+        }
+        // The last command needs a checksum verification. Do nothing until the last byte is received.
+        if ((JVS_RX_DATA[1] as u16) +% 1u16) != end_pos {
+            // At least one command is ready to process.
+            JVS_RX_AVAILABLE = true;
+            return;
+        }
+    }
+
+    // Wait for the last byte, checksum.
+    if ((JVS_RX_DATA[1] as u16) +% 2u16) != (JVS_RX_SIZE as u16) {
+        return;
+    }
+
+    // Let's calculate the checksum.
+    JVS_RX_RECEIVING = false;
+    JVS_RX_AVAILABLE = true;
+    let mut sum: u8 = 0u8;
+    let check_len: u8 = JVS_RX_SIZE -% 1u8;
+    for i in 0u8..check_len {
+        sum = sum +% JVS_RX_DATA[i as u16];
+    }
+    if JVS_RX_DATA[check_len as u16] != sum {
+        // Handles checksum error cases.
+        if JVS_ADDRESS[0] == K_HOST_ADDRESS {
+            // Host mode does not need to send an error response back.
+        } else if JVS_RX_DATA[2] == K_CMD_RESET || JVS_RX_DATA[2] == K_CMD_COMM_CHG {
+            // These commands don't need a response.
+        } else {
+            // Reply with the error and ignore commands in the packet.
+            JVS_RX_ERROR = true;
+        }
+    }
+}

@@ -1,0 +1,420 @@
+// Copyright 2026 Takashi Toyoshima <toyoshim@gmail.com>. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+use jvsio_client::*;
+use jvsio_common::*;
+use jvsio_types::*;
+
+const K_RESET_INTERVAL: u32 = 500u32;
+const K_RESPONSE_TIMEOUT: u32 = 100u32;
+
+enum HostState : u8 {
+    Disconnected = 0,
+    Connected = 1,
+    Reset = 2,
+    ResetWaitInterval = 3,
+    Reset2 = 4,
+    Address = 5,
+    AddressWaitResponse = 6,
+    ReadyCheck = 7,
+    RequestIoId = 8,
+    WaitIoIdResponse = 9,
+    RequestCommandRev = 10,
+    WaitCommandRevResponse = 11,
+    RequestJvRev = 12,
+    WaitJvRevResponse = 13,
+    RequestProtocolVer = 14,
+    WaitProtocolVerResponse = 15,
+    RequestFunctionCheck = 16,
+    WaitFunctionCheckResponse = 17,
+    Ready = 18,
+    RequestSync = 19,
+    WaitSyncResponse = 20,
+    WaitCoinSyncResponse = 21,
+    Timeout = 22,
+    InvalidResponse = 23,
+    Unexpected = 24,
+}
+
+static mut HOST_STATE: HostState = HostState::Disconnected;
+static mut HOST_TICK: u32 = 0u32;
+static mut HOST_DEVICES: u8 = 0u8;
+static mut HOST_TARGET: u8 = 0u8;
+static mut HOST_PLAYERS: [u8; 4] = [0u8; 4];
+static mut HOST_BUTTONS: [u8; 4] = [0u8; 4];
+static mut HOST_COIN_SLOTS: [u8; 4] = [0u8; 4];
+static mut HOST_TOTAL_PLAYER: u8 = 0u8;
+static mut HOST_COIN_STATE: u8 = 0u8;
+static mut HOST_SW_STATE0: [u8; 4] = [0u8; 4];
+static mut HOST_SW_STATE1: [u8; 4] = [0u8; 4];
+
+fn time_in_range(start: u32, now: u32, duration: u32) -> bool {
+    let end: u32 = start +% duration;
+    if end < start {
+        // The u32 value wraps. So, "end < now < start" is out of the range.
+        !(end < now && now < start)
+    } else {
+        start <= now && now <= end
+    }
+}
+
+const K_STATUS_NONE: u8 = 0xFFu8;
+
+fn send_simple_cmd(cmd: u8, next: HostState) {
+    JVS_TX_DATA[0] = HOST_TARGET;
+    JVS_TX_DATA[1] = 2u8; // Bytes
+    JVS_TX_DATA[2] = cmd;
+    jvsio_client_will_send();
+    jvsio_send_packet();
+    HOST_TICK = jvsio_client_get_tick();
+    HOST_STATE = next;
+}
+
+fn receive_status() -> u8 {
+    if !time_in_range(HOST_TICK, jvsio_client_get_tick(), K_RESPONSE_TIMEOUT) {
+        HOST_STATE = HostState::Timeout;
+        return K_STATUS_NONE;
+    }
+
+    JVS_ADDRESS[0] = K_HOST_ADDRESS;
+    jvsio_receive(false);
+    if JVS_RX_ERROR || !JVS_RX_AVAILABLE {
+        return K_STATUS_NONE;
+    }
+
+    let len: u8 = JVS_RX_DATA[1] -% 1u8;
+    JVS_RX_SIZE = 0u8;
+    JVS_RX_AVAILABLE = false;
+    JVS_RX_RECEIVING = false;
+    len
+}
+
+pub fn jvsio_host_init() {
+    HOST_STATE = HostState::Disconnected;
+    JVS_RX_SIZE = 0u8;
+    JVS_RX_READ_PTR = 0u8;
+    JVS_RX_RECEIVING = false;
+    JVS_RX_ESCAPING = false;
+    JVS_RX_AVAILABLE = false;
+    JVS_RX_ERROR = false;
+    JVS_TX_REPORT_SIZE = 0u8;
+    JVS_NODES = 1u8;
+    JVS_ADDRESS[0] = K_BROADCAST_ADDRESS;
+
+    jvsio_client_will_receive();
+}
+
+pub fn jvsio_host_run() -> bool {
+    let mut status_len: u8 = 0u8;
+    let connected: bool = jvsio_client_is_sense_connected();
+    if !connected {
+        HOST_STATE = HostState::Disconnected;
+    }
+
+    match HOST_STATE {
+        HostState::Disconnected => {
+            if connected {
+                HOST_TICK = jvsio_client_get_tick();
+                HOST_STATE = HostState::Connected;
+            }
+            false
+        }
+        HostState::Connected => {
+            // Wait til 500[ms] to operate the RESET.
+            if time_in_range(HOST_TICK, jvsio_client_get_tick(), K_RESET_INTERVAL) {
+                return false;
+            }
+            HOST_STATE = HostState::Reset;
+            false
+        }
+        HostState::ResetWaitInterval => {
+            // Wait til 500[ms] to operate the second RESET.
+            if time_in_range(HOST_TICK, jvsio_client_get_tick(), K_RESET_INTERVAL) {
+                return false;
+            }
+            HOST_STATE = HostState::Reset2;
+            false
+        }
+        HostState::Reset | HostState::Reset2 => {
+            jvsio_client_dump("RESET", &JVS_RX_DATA, 0u8, 0u8);
+            JVS_TX_DATA[0] = K_BROADCAST_ADDRESS;
+            JVS_TX_DATA[1] = 3u8; // Bytes
+            JVS_TX_DATA[2] = K_CMD_RESET;
+            JVS_TX_DATA[3] = 0xD9u8; // Magic number.
+            jvsio_client_will_send();
+            jvsio_send_packet();
+            HOST_TICK = jvsio_client_get_tick();
+            HOST_DEVICES = 0u8;
+            HOST_TOTAL_PLAYER = 0u8;
+            HOST_COIN_STATE = 0u8;
+            HOST_STATE = if HOST_STATE == HostState::Reset {
+                HostState::ResetWaitInterval
+            } else {
+                HostState::Address
+            };
+            false
+        }
+        HostState::Address => {
+            if HOST_DEVICES == 255u8 {
+                HOST_STATE = HostState::Unexpected;
+                return false;
+            }
+            HOST_DEVICES = HOST_DEVICES +% 1u8;
+            JVS_TX_DATA[0] = K_BROADCAST_ADDRESS;
+            JVS_TX_DATA[1] = 3u8; // Bytes
+            JVS_TX_DATA[2] = K_CMD_ADDRESS_SET;
+            JVS_TX_DATA[3] = HOST_DEVICES;
+            jvsio_client_will_send();
+            jvsio_send_packet();
+            HOST_TICK = jvsio_client_get_tick();
+            HOST_STATE = HostState::AddressWaitResponse;
+            false
+        }
+        HostState::AddressWaitResponse => {
+            status_len = receive_status();
+            if status_len == K_STATUS_NONE {
+                return false;
+            }
+            if status_len != 2u8 || JVS_RX_DATA[2] != 1u8 || JVS_RX_DATA[3] != 1u8 {
+                HOST_STATE = HostState::InvalidResponse;
+                return false;
+            }
+            HOST_TICK = jvsio_client_get_tick();
+            HOST_STATE = HostState::ReadyCheck;
+            false
+        }
+        HostState::ReadyCheck => {
+            if !jvsio_client_is_sense_ready() {
+                if !time_in_range(HOST_TICK, jvsio_client_get_tick(), 2u32) {
+                    // More I/O devices exist. Assign for the next.
+                    HOST_STATE = HostState::Address;
+                }
+                return false;
+            }
+            HOST_TARGET = 1u8;
+            HOST_STATE = HostState::RequestIoId;
+            false
+        }
+        HostState::RequestIoId => {
+            send_simple_cmd(K_CMD_IO_ID, HostState::WaitIoIdResponse);
+            false
+        }
+        HostState::WaitIoIdResponse => {
+            status_len = receive_status();
+            if status_len == K_STATUS_NONE {
+                return false;
+            }
+            if status_len < 3u8 || JVS_RX_DATA[2] != 1u8 || JVS_RX_DATA[3] != 1u8 {
+                HOST_STATE = HostState::InvalidResponse;
+                return false;
+            }
+            jvsio_client_io_id_received(HOST_TARGET, &JVS_RX_DATA, 4u8, status_len -% 2u8);
+            HOST_STATE = HostState::RequestCommandRev;
+            false
+        }
+        HostState::RequestCommandRev => {
+            send_simple_cmd(K_CMD_COMMAND_REV, HostState::WaitCommandRevResponse);
+            false
+        }
+        HostState::WaitCommandRevResponse => {
+            status_len = receive_status();
+            if status_len == K_STATUS_NONE {
+                return false;
+            }
+            if status_len != 3u8 || JVS_RX_DATA[2] != 1u8 || JVS_RX_DATA[3] != 1u8 {
+                HOST_STATE = HostState::InvalidResponse;
+                return false;
+            }
+            jvsio_client_command_rev_received(HOST_TARGET, JVS_RX_DATA[4]);
+            HOST_STATE = HostState::RequestJvRev;
+            false
+        }
+        HostState::RequestJvRev => {
+            send_simple_cmd(K_CMD_JV_REV, HostState::WaitJvRevResponse);
+            false
+        }
+        HostState::WaitJvRevResponse => {
+            status_len = receive_status();
+            if status_len == K_STATUS_NONE {
+                return false;
+            }
+            if status_len != 3u8 || JVS_RX_DATA[2] != 1u8 || JVS_RX_DATA[3] != 1u8 {
+                HOST_STATE = HostState::InvalidResponse;
+                return false;
+            }
+            jvsio_client_jv_rev_received(HOST_TARGET, JVS_RX_DATA[4]);
+            HOST_STATE = HostState::RequestProtocolVer;
+            false
+        }
+        HostState::RequestProtocolVer => {
+            send_simple_cmd(K_CMD_PROTOCOL_VER, HostState::WaitProtocolVerResponse);
+            false
+        }
+        HostState::WaitProtocolVerResponse => {
+            status_len = receive_status();
+            if status_len == K_STATUS_NONE {
+                return false;
+            }
+            if status_len != 3u8 || JVS_RX_DATA[2] != 1u8 || JVS_RX_DATA[3] != 1u8 {
+                HOST_STATE = HostState::InvalidResponse;
+                return false;
+            }
+            jvsio_client_protocol_ver_received(HOST_TARGET, JVS_RX_DATA[4]);
+            HOST_STATE = HostState::RequestFunctionCheck;
+            false
+        }
+        HostState::RequestFunctionCheck => {
+            send_simple_cmd(K_CMD_FUNCTION_CHECK, HostState::WaitFunctionCheckResponse);
+            false
+        }
+        HostState::WaitFunctionCheckResponse => {
+            status_len = receive_status();
+            if status_len == K_STATUS_NONE {
+                return false;
+            }
+            if status_len < 3u8 || JVS_RX_DATA[2] != 1u8 || JVS_RX_DATA[3] != 1u8 {
+                HOST_STATE = HostState::InvalidResponse;
+                return false;
+            }
+            if HOST_TARGET <= 4u8 {
+                // Doesn't support 5+ devices.
+                let tidx: u16 = (HOST_TARGET -% 1u8) as u16;
+                let mut i: u8 = 2u8;
+                while i < status_len {
+                    let base: u8 = 2u8 +% i;
+                    let ftype: u8 = JVS_RX_DATA[base as u16];
+                    if ftype == 0x01u8 {
+                        let p: u8 = JVS_RX_DATA[(base +% 1u8) as u16];
+                        HOST_PLAYERS[tidx] = p;
+                        HOST_BUTTONS[tidx] = JVS_RX_DATA[(base +% 2u8) as u16];
+                        HOST_TOTAL_PLAYER = HOST_TOTAL_PLAYER +% p;
+                        if HOST_TOTAL_PLAYER > 4u8 {
+                            HOST_TOTAL_PLAYER = 4u8;
+                        }
+                    } else if ftype == 0x02u8 {
+                        HOST_COIN_SLOTS[tidx] = JVS_RX_DATA[(base +% 1u8) as u16];
+                    }
+                    i = i +% 4u8;
+                }
+            }
+            jvsio_client_function_check_received(HOST_TARGET, &JVS_RX_DATA, 4u8, status_len -% 2u8);
+            if HOST_TARGET != HOST_DEVICES {
+                HOST_STATE = HostState::RequestIoId;
+                HOST_TARGET = HOST_TARGET +% 1u8;
+                return false;
+            }
+            HOST_STATE = HostState::Ready;
+            false
+        }
+        HostState::Ready => true,
+        HostState::RequestSync => {
+            let tidx: u16 = (HOST_TARGET -% 1u8) as u16;
+            JVS_TX_DATA[0] = HOST_TARGET;
+            JVS_TX_DATA[1] = 6u8; // Bytes
+            JVS_TX_DATA[2] = K_CMD_SW_INPUT;
+            JVS_TX_DATA[3] = HOST_PLAYERS[tidx];
+            JVS_TX_DATA[4] = (HOST_BUTTONS[tidx] +% 7u8) >> 3u8;
+            JVS_TX_DATA[5] = K_CMD_COIN_INPUT;
+            JVS_TX_DATA[6] = HOST_COIN_SLOTS[tidx];
+            jvsio_client_will_send();
+            jvsio_send_packet();
+            HOST_TICK = jvsio_client_get_tick();
+            HOST_STATE = HostState::WaitSyncResponse;
+            false
+        }
+        HostState::WaitSyncResponse => {
+            status_len = receive_status();
+            if status_len == K_STATUS_NONE {
+                return false;
+            }
+            let tidx: u16 = (HOST_TARGET -% 1u8) as u16;
+            let button_bytes: u8 = (HOST_BUTTONS[tidx] +% 7u8) >> 3u8;
+            let sw_bytes: u8 = 1u8 +% (button_bytes *% HOST_PLAYERS[tidx]);
+            let coin_bytes: u8 = HOST_COIN_SLOTS[tidx] *% 2u8;
+            let status_bytes: u8 = 3u8 +% sw_bytes +% coin_bytes;
+            if status_len != status_bytes
+                || JVS_RX_DATA[2] != 1u8
+                || JVS_RX_DATA[3] != 1u8
+                || JVS_RX_DATA[(4u8 +% sw_bytes) as u16] != 1u8
+            {
+                HOST_STATE = HostState::InvalidResponse;
+                return false;
+            }
+            let mut player_index: u8 = 0u8;
+            for _i in 0u8..(HOST_TARGET -% 1u8) {
+                player_index = player_index +% HOST_PLAYERS[tidx];
+            }
+            HOST_COIN_STATE = HOST_COIN_STATE | (JVS_RX_DATA[4] & 0x80u8);
+            for player in 0u8..HOST_PLAYERS[tidx] {
+                let p_idx: u16 = (player_index +% player) as u16;
+                let off: u8 = 5u8 +% (button_bytes *% player);
+                HOST_SW_STATE0[p_idx] = JVS_RX_DATA[off as u16];
+                HOST_SW_STATE1[p_idx] = JVS_RX_DATA[(off +% 1u8) as u16];
+            }
+            for player in 0u8..HOST_COIN_SLOTS[tidx] {
+                let mask: u8 = 1u8 << (player_index +% player);
+                if (HOST_COIN_STATE & mask) != 0u8 {
+                    HOST_COIN_STATE = HOST_COIN_STATE & (mask ^ 0xFFu8);
+                } else {
+                    let c_idx: u8 = 5u8 +% sw_bytes +% (player *% 2u8);
+                    let coin: u16 = ((JVS_RX_DATA[c_idx as u16] as u16) << 8u16)
+                        | (JVS_RX_DATA[(c_idx +% 1u8) as u16] as u16);
+                    if (coin & 0xC000u16) != 0u16 || coin == 0u16 {
+                        continue;
+                    }
+                    HOST_COIN_STATE = HOST_COIN_STATE | mask;
+                    JVS_TX_DATA[0] = HOST_TARGET;
+                    JVS_TX_DATA[1] = 5u8; // Bytes
+                    JVS_TX_DATA[2] = K_CMD_COIN_SUB;
+                    JVS_TX_DATA[3] = 1u8 +% player;
+                    JVS_TX_DATA[4] = 0u8;
+                    JVS_TX_DATA[5] = 1u8;
+                    jvsio_client_will_send();
+                    jvsio_send_packet();
+                    HOST_TICK = jvsio_client_get_tick();
+                    HOST_STATE = HostState::WaitCoinSyncResponse;
+                    return false;
+                }
+            }
+            if HOST_TARGET == HOST_DEVICES {
+                HOST_STATE = HostState::Ready;
+                jvsio_client_synced(HOST_TOTAL_PLAYER, HOST_COIN_STATE, &HOST_SW_STATE0, &HOST_SW_STATE1);
+            } else {
+                HOST_STATE = HostState::RequestSync;
+                HOST_TARGET = HOST_TARGET +% 1u8;
+            }
+            false
+        }
+        HostState::WaitCoinSyncResponse => {
+            status_len = receive_status();
+            if status_len == K_STATUS_NONE {
+                return false;
+            }
+            if status_len != 2u8 || JVS_RX_DATA[2] != 1u8 || JVS_RX_DATA[3] != 1u8 {
+                HOST_STATE = HostState::InvalidResponse;
+                return false;
+            }
+            if HOST_TARGET == HOST_DEVICES {
+                HOST_STATE = HostState::Ready;
+                jvsio_client_synced(HOST_TOTAL_PLAYER, HOST_COIN_STATE, &HOST_SW_STATE0, &HOST_SW_STATE1);
+            } else {
+                HOST_STATE = HostState::RequestSync;
+                HOST_TARGET = HOST_TARGET +% 1u8;
+            }
+            false
+        }
+        HostState::Timeout | HostState::InvalidResponse | HostState::Unexpected => {
+            HOST_STATE = HostState::Disconnected;
+            false
+        }
+    }
+}
+
+pub fn jvsio_host_sync() {
+    if HOST_STATE != HostState::Ready {
+        return;
+    }
+    HOST_STATE = HostState::RequestSync;
+    HOST_TARGET = 1u8;
+}

@@ -1,0 +1,256 @@
+// Copyright 2026 Takashi Toyoshima <toyoshim@gmail.com>. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+use jvsio_client::*;
+use jvsio_common::*;
+use jvsio_types::*;
+
+static mut NEW_ADDRESS: u8 = K_BROADCAST_ADDRESS;
+static mut NO_STATUS: bool = false;
+static mut COMM_MODE: JvsCommSupMode = JvsCommSupMode::Mode115200;
+
+fn sense_not_ready() {
+    jvsio_client_set_sense(false);
+    jvsio_client_set_led(false);
+}
+
+fn sense_ready() {
+    jvsio_client_set_sense(true);
+    jvsio_client_set_led(true);
+}
+
+fn send_status() {
+    // Should not reply if NO_STATUS is set, e.g. for broadcast commands.
+    if NO_STATUS {
+        NO_STATUS = false;
+        return;
+    }
+
+    JVS_TX_REPORT_SIZE = 0u8;
+
+    // Direction should be changed within 100usec from sending/receiving a packet.
+    jvsio_client_will_send();
+
+    if COMM_MODE == JvsCommSupMode::Mode115200 {
+        // Spec requires 100usec interval at minimum between each packet.
+        // But response should be sent within 1msec from the last byte received.
+        jvsio_client_delay_microseconds(100u16);
+    }
+
+    // Address is just assigned.
+    if K_BROADCAST_ADDRESS != NEW_ADDRESS {
+        for i in 0u8..JVS_NODES {
+            if JVS_ADDRESS[i as u16] != K_BROADCAST_ADDRESS {
+                continue;
+            }
+            JVS_ADDRESS[i as u16] = NEW_ADDRESS;
+            if i == (JVS_NODES -% 1u8) {
+                sense_ready();
+            }
+            break;
+        }
+        NEW_ADDRESS = K_BROADCAST_ADDRESS;
+    }
+
+    jvsio_send_packet();
+}
+
+fn send_ok_status() {
+    if JVS_TX_REPORT_SIZE > 253u8 {
+        jvsio_push_overflow_status();
+    } else {
+        JVS_TX_DATA[0] = K_HOST_ADDRESS;
+        JVS_TX_DATA[1] = 2u8 +% JVS_TX_REPORT_SIZE;
+        JVS_TX_DATA[2] = 0x01u8;
+    }
+    send_status();
+}
+
+fn send_sum_error_status() {
+    JVS_TX_DATA[0] = K_HOST_ADDRESS;
+    JVS_TX_DATA[1] = 2u8;
+    JVS_TX_DATA[2] = 0x03u8;
+    send_status();
+}
+
+fn get_receiving_node() -> u8 {
+    let mut node: u8 = K_BROADCAST_ADDRESS;
+    for i in 0u8..JVS_NODES {
+        if JVS_ADDRESS[i as u16] == JVS_RX_DATA[0] {
+            node = i;
+        }
+    }
+    node
+}
+
+fn mode_from_u8(v: u8) -> JvsCommSupMode {
+    match v {
+        1u8 => JvsCommSupMode::Mode1M,
+        2u8 => JvsCommSupMode::Mode3M,
+        _ => JvsCommSupMode::Mode115200,
+    }
+}
+
+fn receive_command(node: u8, base: u8, len: u8, commit: bool) -> bool {
+    let cmd: u8 = JVS_RX_DATA[base as u16];
+    match cmd {
+        K_CMD_RESET => {
+            sense_not_ready();
+            for i in 0u8..JVS_NODES {
+                JVS_ADDRESS[i as u16] = K_BROADCAST_ADDRESS;
+            }
+            JVS_RX_RECEIVING = false;
+            NO_STATUS = true;
+            jvsio_client_dump("reset", &JVS_RX_DATA, 0u8, 0u8);
+            let _ok: bool = jvsio_client_receive_command(node, &JVS_RX_DATA, base, len, commit);
+        }
+        K_CMD_ADDRESS_SET => {
+            if JVS_DOWNSTREAM_READY {
+                NEW_ADDRESS = JVS_RX_DATA[(base +% 1u8) as u16];
+                jvsio_client_dump("address", &JVS_RX_DATA, base +% 1u8, 1u8);
+                jvsio_node_push_report(K_REPORT_OK);
+            } else {
+                JVS_RX_RECEIVING = false;
+                NO_STATUS = true;
+            }
+        }
+        K_CMD_COMMAND_REV => {
+            jvsio_node_push_report(K_REPORT_OK);
+            jvsio_node_push_report(0x13u8);
+        }
+        K_CMD_JV_REV => {
+            jvsio_node_push_report(K_REPORT_OK);
+            jvsio_node_push_report(0x30u8);
+        }
+        K_CMD_PROTOCOL_VER => {
+            jvsio_node_push_report(K_REPORT_OK);
+            if jvsio_client_set_comm_sup_mode(JvsCommSupMode::Mode1M, true)
+                || jvsio_client_set_comm_sup_mode(JvsCommSupMode::Mode3M, true)
+            {
+                jvsio_node_push_report(0x20u8);
+            } else {
+                jvsio_node_push_report(0x10u8);
+            }
+        }
+        K_CMD_MAIN_ID => {
+            jvsio_node_push_report(K_REPORT_OK);
+        }
+        K_CMD_RETRY => {}
+        K_CMD_COMM_SUP => {
+            jvsio_node_push_report(K_REPORT_OK);
+            let mut sup: u8 = 1u8;
+            if jvsio_client_set_comm_sup_mode(JvsCommSupMode::Mode1M, true) {
+                sup = sup | 2u8;
+            }
+            if jvsio_client_set_comm_sup_mode(JvsCommSupMode::Mode3M, true) {
+                sup = sup | 4u8;
+            }
+            jvsio_node_push_report(sup);
+        }
+        K_CMD_COMM_CHG => {
+            let raw_mode: u8 = JVS_RX_DATA[(JVS_RX_READ_PTR +% 1u8) as u16];
+            if raw_mode <= 2u8 {
+                let m: JvsCommSupMode = mode_from_u8(raw_mode);
+                if jvsio_client_set_comm_sup_mode(m, false) {
+                    COMM_MODE = m;
+                }
+            }
+        }
+        _ => {
+            return jvsio_client_receive_command(node, &JVS_RX_DATA, base, len, commit);
+        }
+    }
+    true
+}
+
+pub fn jvsio_node_is_busy() -> bool {
+    JVS_RX_RECEIVING
+}
+
+pub fn jvsio_node_run(speculative: bool) {
+    if speculative {
+        loop {
+            jvsio_receive(true);
+            if !JVS_RX_AVAILABLE {
+                return;
+            }
+            JVS_RX_AVAILABLE = false;
+            let node: u8 = get_receiving_node();
+            if JVS_RX_ERROR {
+                jvsio_client_rollback();
+                JVS_RX_RECEIVING = false;
+                send_sum_error_status();
+                return;
+            }
+            if JVS_RX_RECEIVING {
+                let cmd: u8 = JVS_RX_DATA[JVS_RX_READ_PTR as u16];
+                if cmd == K_CMD_RESET || cmd == K_CMD_ADDRESS_SET || cmd == K_CMD_COMM_CHG {
+                    // These commands should not be handled without verification.
+                    return;
+                }
+            }
+            let len: u8 = jvsio_get_command_size(JVS_RX_READ_PTR, JVS_RX_SIZE -% JVS_RX_READ_PTR);
+            if len == K_CMD_SIZE_UNKNOWN || !receive_command(node, JVS_RX_READ_PTR, len, !JVS_RX_RECEIVING) {
+                while !JVS_RX_AVAILABLE {
+                    jvsio_receive(false);
+                }
+                if JVS_RX_ERROR {
+                    send_sum_error_status();
+                    return;
+                }
+                jvsio_push_unknown_command_status();
+                send_status();
+                return;
+            }
+            JVS_RX_READ_PTR = JVS_RX_READ_PTR +% len;
+            if !JVS_RX_RECEIVING {
+                send_ok_status();
+            }
+        }
+    } else {
+        jvsio_receive(false);
+        if !JVS_RX_AVAILABLE {
+            return;
+        }
+        JVS_RX_AVAILABLE = false;
+        if JVS_RX_ERROR {
+            send_sum_error_status();
+            return;
+        }
+        let node: u8 = get_receiving_node();
+        let end: u8 = JVS_RX_SIZE -% 1u8;
+        while JVS_RX_READ_PTR < end {
+            let len: u8 = jvsio_get_command_size(JVS_RX_READ_PTR, JVS_RX_SIZE -% JVS_RX_READ_PTR);
+            if len == K_CMD_SIZE_UNKNOWN
+                || !receive_command(node, JVS_RX_READ_PTR, len, true)
+            {
+                jvsio_push_unknown_command_status();
+                send_status();
+                return;
+            }
+            JVS_RX_READ_PTR = JVS_RX_READ_PTR +% len;
+        }
+        send_ok_status();
+    }
+}
+
+pub fn jvsio_node_init(given_nodes: u8) {
+    JVS_NODES = if given_nodes != 0u8 { given_nodes } else { 1u8 };
+    JVS_RX_SIZE = 0u8;
+    JVS_RX_READ_PTR = 0u8;
+    JVS_RX_RECEIVING = false;
+    JVS_RX_ESCAPING = false;
+    JVS_RX_AVAILABLE = false;
+    JVS_RX_ERROR = false;
+    NEW_ADDRESS = K_BROADCAST_ADDRESS;
+    NO_STATUS = false;
+    JVS_TX_REPORT_SIZE = 0u8;
+    JVS_DOWNSTREAM_READY = false;
+    COMM_MODE = JvsCommSupMode::Mode115200;
+    for i in 0u8..JVS_NODES {
+        JVS_ADDRESS[i as u16] = K_BROADCAST_ADDRESS;
+    }
+
+    jvsio_client_will_receive();
+}

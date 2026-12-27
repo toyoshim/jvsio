@@ -1,0 +1,149 @@
+// Copyright 2026 Takashi Toyoshima <toyoshim@gmail.com>. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+use jvsio_types::*;
+
+pub static mut MOCK_READY: bool = false;
+pub static mut MOCK_DOWNSTREAM_READY: bool = true;
+pub static mut MOCK_SUPPORT_3M: bool = false;
+pub static mut MOCK_COMM_MODE: JvsCommSupMode = JvsCommSupMode::Mode115200;
+pub static mut MOCK_ROLLBACK_COUNT: u8 = 0u8;
+pub static mut MOCK_RAW_OUT_COUNT: u16 = 0u16;
+pub static mut MOCK_IN_BUF: [u8; 256] = [0u8; 256];
+pub static mut MOCK_IN_RD: u16 = 0u16;
+pub static mut MOCK_IN_WR: u16 = 0u16;
+
+pub static mut MOCK_OUT_BUF: [u8; 256] = [0u8; 256];
+pub static mut MOCK_OUT_LEN: u16 = 0u16;
+pub static mut MOCK_OUT_MARKED: bool = false;
+
+// Up to 8 recorded commands, each up to 16 bytes
+pub static mut MOCK_CMD_COUNT: u8 = 0u8;
+pub static mut MOCK_CMD_NODE: [u8; 8] = [0u8; 8];
+pub static mut MOCK_CMD_LEN: [u8; 8] = [0u8; 8];
+pub static mut MOCK_CMD_COMMIT: [bool; 8] = [false; 8];
+pub static mut MOCK_CMD_DATA: [u8; 128] = [0u8; 128];
+
+// Up to 8 queued reports, each up to 8 bytes
+pub static mut MOCK_REP_RD: u8 = 0u8;
+pub static mut MOCK_REP_WR: u8 = 0u8;
+pub static mut MOCK_REP_LEN: [u8; 8] = [0u8; 8];
+pub static mut MOCK_REP_DATA: [u8; 64] = [0u8; 64];
+
+pub fn mock_reset() {
+    MOCK_READY = false;
+    MOCK_DOWNSTREAM_READY = true;
+    MOCK_SUPPORT_3M = false;
+    MOCK_COMM_MODE = JvsCommSupMode::Mode115200;
+    MOCK_ROLLBACK_COUNT = 0u8;
+    MOCK_RAW_OUT_COUNT = 0u16;
+    MOCK_IN_RD = 0u16;
+    MOCK_IN_WR = 0u16;
+    MOCK_OUT_LEN = 0u16;
+    MOCK_OUT_MARKED = false;
+    MOCK_CMD_COUNT = 0u8;
+    MOCK_REP_RD = 0u8;
+    MOCK_REP_WR = 0u8;
+}
+
+pub fn mock_in_push(b: u8) {
+    MOCK_IN_BUF[MOCK_IN_WR] = b;
+    MOCK_IN_WR = MOCK_IN_WR +% 1u16;
+}
+
+pub fn mock_in_empty() -> bool {
+    MOCK_IN_RD == MOCK_IN_WR
+}
+
+pub fn mock_out_empty() -> bool {
+    MOCK_OUT_LEN == 0u16
+}
+
+pub fn mock_push_report(rep: &[u8]) {
+    let slot: u16 = MOCK_REP_WR as u16;
+    let len: u8 = rep.len() as u8;
+    MOCK_REP_LEN[slot] = len;
+    for i in 0u8..len {
+        MOCK_REP_DATA[(slot * 8u16) +% (i as u16)] = rep[i as u16];
+    }
+    MOCK_REP_WR = MOCK_REP_WR +% 1u8;
+}
+
+pub fn jvsio_client_is_data_available() -> bool {
+    MOCK_IN_RD != MOCK_IN_WR
+}
+
+pub fn jvsio_client_will_send() {}
+
+pub fn jvsio_client_will_receive() {}
+
+pub fn jvsio_client_send(data: u8) {
+    MOCK_RAW_OUT_COUNT = MOCK_RAW_OUT_COUNT +% 1u16;
+    if MOCK_OUT_MARKED {
+        MOCK_OUT_BUF[MOCK_OUT_LEN] = data +% 1u8;
+        MOCK_OUT_LEN = MOCK_OUT_LEN +% 1u16;
+        MOCK_OUT_MARKED = false;
+    } else if data == K_MARKER {
+        MOCK_OUT_MARKED = true;
+    } else {
+        MOCK_OUT_BUF[MOCK_OUT_LEN] = data;
+        MOCK_OUT_LEN = MOCK_OUT_LEN +% 1u16;
+    }
+}
+
+pub fn jvsio_client_receive() -> u8 {
+    let c: u8 = MOCK_IN_BUF[MOCK_IN_RD];
+    MOCK_IN_RD = MOCK_IN_RD +% 1u16;
+    c
+}
+
+pub fn jvsio_client_dump(_s: &const [u8], _data: &[u8], _base: u8, _len: u8) {}
+
+pub fn jvsio_client_is_sense_ready() -> bool {
+    MOCK_DOWNSTREAM_READY
+}
+
+pub fn jvsio_client_rollback() {
+    MOCK_ROLLBACK_COUNT = MOCK_ROLLBACK_COUNT +% 1u8;
+}
+
+pub fn jvsio_client_receive_command(node: u8, data: &[u8], base: u8, len: u8, commit: bool) -> bool {
+    let slot: u16 = MOCK_CMD_COUNT as u16;
+    MOCK_CMD_NODE[slot] = node;
+    MOCK_CMD_LEN[slot] = len;
+    MOCK_CMD_COMMIT[slot] = commit;
+    for i in 0u8..len {
+        MOCK_CMD_DATA[(slot * 16u16) +% (i as u16)] = data[(base as u16) +% (i as u16)];
+    }
+    MOCK_CMD_COUNT = MOCK_CMD_COUNT +% 1u8;
+
+    if MOCK_REP_RD == MOCK_REP_WR {
+        return false;
+    }
+    let rslot: u16 = MOCK_REP_RD as u16;
+    let rlen: u8 = MOCK_REP_LEN[rslot];
+    MOCK_REP_RD = MOCK_REP_RD +% 1u8;
+    for i in 0u8..rlen {
+        jvsio_node_push_report(MOCK_REP_DATA[(rslot * 8u16) +% (i as u16)]);
+    }
+    true
+}
+
+pub fn jvsio_client_set_comm_sup_mode(mode: JvsCommSupMode, dryrun: bool) -> bool {
+    if mode == JvsCommSupMode::Mode115200 || (MOCK_SUPPORT_3M && mode == JvsCommSupMode::Mode3M) {
+        if !dryrun {
+            MOCK_COMM_MODE = mode;
+        }
+        return true;
+    }
+    false
+}
+
+pub fn jvsio_client_set_sense(ready: bool) {
+    MOCK_READY = ready;
+}
+
+pub fn jvsio_client_set_led(_ready: bool) {}
+
+pub fn jvsio_client_delay_microseconds(_usec: u16) {}

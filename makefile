@@ -1,13 +1,18 @@
-CFLAGS  = -V -mmcs51 --model-large --xram-size 0x1800 --xram-loc 0x0000 --code-size 0xec00 --stack-auto --Werror -Isrc --opt-code-speed
-CC      = sdcc
-OBJS	  = jvsio_host.rel jvsio_node.rel
+# Copyright 2026 Takashi Toyoshima <toyoshim@gmail.com>. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
 
-.PHONY: all clean build
+AUN ?= ./third_party/aun/target/release/aun
 
-all: $(OBJS)
+.PHONY: test test-node test-host compiler
 
-clean:
-	rm *.asm *.lst *.rel *.sym
+test: test-node test-host
 
-%.rel: %.c *.h
-	$(CC) -c $(CFLAGS) -o $@ $<
+test-node:
+	$(AUN) test test/node/aun.toml
+
+test-host:
+	$(AUN) test test/host/aun.toml
+
+compiler:
+	cargo build --manifest-path third_party/aun/Cargo.toml --bin aun --release

@@ -1,0 +1,14 @@
+# Copyright 2026 Takashi Toyoshima <toyoshim@gmail.com>. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+sources = [
+    "../../src/jvsio_types.aun",
+    "jvsio_client.aun",
+    "../../src/jvsio_common.aun",
+    "../../src/jvsio_node.aun",
+]
+
+test_sources = [
+    "node_test.aun",
+]

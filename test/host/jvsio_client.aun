@@ -1,0 +1,142 @@
+// Copyright 2026 Takashi Toyoshima <toyoshim@gmail.com>. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+use jvsio_types::*;
+
+pub static mut H_CONNECTED: bool = false;
+pub static mut H_SENSE_READY: bool = false;
+pub static mut H_TICK: u32 = 0u32;
+
+pub static mut H_IN_BUF: [u8; 256] = [0u8; 256];
+pub static mut H_IN_RD: u16 = 0u16;
+pub static mut H_IN_WR: u16 = 0u16;
+
+pub static mut H_OUT_BUF: [u8; 256] = [0u8; 256];
+pub static mut H_OUT_LEN: u16 = 0u16;
+pub static mut H_OUT_MARKED: bool = false;
+
+pub static mut H_IO_ID_COUNT: u8 = 0u8;
+pub static mut H_IO_ID_ADDR: u8 = 0u8;
+pub static mut H_IO_ID_LEN: u8 = 0u8;
+pub static mut H_IO_ID_FIRST: u8 = 0u8;
+
+pub static mut H_CMD_REV_ADDR: u8 = 0u8;
+pub static mut H_CMD_REV: u8 = 0u8;
+pub static mut H_JV_REV: u8 = 0u8;
+pub static mut H_PROTO_VER: u8 = 0u8;
+pub static mut H_FUNC_CHECK_COUNT: u8 = 0u8;
+
+pub static mut H_SYNCED_COUNT: u8 = 0u8;
+pub static mut H_SYNCED_PLAYERS: u8 = 0u8;
+pub static mut H_SYNCED_COIN: u8 = 0u8;
+pub static mut H_SYNCED_SW0: [u8; 4] = [0u8; 4];
+pub static mut H_SYNCED_SW1: [u8; 4] = [0u8; 4];
+
+pub fn host_mock_reset() {
+    H_CONNECTED = false;
+    H_SENSE_READY = false;
+    H_TICK = 0u32;
+    H_IN_RD = 0u16;
+    H_IN_WR = 0u16;
+    H_OUT_LEN = 0u16;
+    H_OUT_MARKED = false;
+    H_IO_ID_COUNT = 0u8;
+    H_IO_ID_ADDR = 0u8;
+    H_IO_ID_LEN = 0u8;
+    H_IO_ID_FIRST = 0u8;
+    H_CMD_REV_ADDR = 0u8;
+    H_CMD_REV = 0u8;
+    H_JV_REV = 0u8;
+    H_PROTO_VER = 0u8;
+    H_FUNC_CHECK_COUNT = 0u8;
+    H_SYNCED_COUNT = 0u8;
+    H_SYNCED_PLAYERS = 0u8;
+    H_SYNCED_COIN = 0u8;
+    for i in 0u16..4u16 {
+        H_SYNCED_SW0[i] = 0u8;
+        H_SYNCED_SW1[i] = 0u8;
+    }
+}
+
+pub fn host_in_push(b: u8) {
+    H_IN_BUF[H_IN_WR] = b;
+    H_IN_WR = H_IN_WR +% 1u16;
+}
+
+pub fn jvsio_client_is_data_available() -> bool {
+    H_IN_RD != H_IN_WR
+}
+
+pub fn jvsio_client_will_send() {}
+
+pub fn jvsio_client_will_receive() {}
+
+pub fn jvsio_client_send(data: u8) {
+    if H_OUT_MARKED {
+        H_OUT_BUF[H_OUT_LEN] = data +% 1u8;
+        H_OUT_LEN = H_OUT_LEN +% 1u16;
+        H_OUT_MARKED = false;
+    } else if data == K_MARKER {
+        H_OUT_MARKED = true;
+    } else {
+        H_OUT_BUF[H_OUT_LEN] = data;
+        H_OUT_LEN = H_OUT_LEN +% 1u16;
+    }
+}
+
+pub fn jvsio_client_receive() -> u8 {
+    let c: u8 = H_IN_BUF[H_IN_RD];
+    H_IN_RD = H_IN_RD +% 1u16;
+    c
+}
+
+pub fn jvsio_client_dump(_s: &const [u8], _data: &[u8], _base: u8, _len: u8) {}
+
+pub fn jvsio_client_is_sense_ready() -> bool {
+    H_SENSE_READY
+}
+
+pub fn jvsio_client_is_sense_connected() -> bool {
+    H_CONNECTED
+}
+
+pub fn jvsio_client_get_tick() -> u32 {
+    H_TICK
+}
+
+pub fn jvsio_client_io_id_received(address: u8, data: &[u8], base: u8, len: u8) {
+    H_IO_ID_COUNT = H_IO_ID_COUNT +% 1u8;
+    H_IO_ID_ADDR = address;
+    H_IO_ID_LEN = len;
+    if len > 0u8 {
+        H_IO_ID_FIRST = data[base as u16];
+    }
+}
+
+pub fn jvsio_client_command_rev_received(address: u8, rev: u8) {
+    H_CMD_REV_ADDR = address;
+    H_CMD_REV = rev;
+}
+
+pub fn jvsio_client_jv_rev_received(_address: u8, rev: u8) {
+    H_JV_REV = rev;
+}
+
+pub fn jvsio_client_protocol_ver_received(_address: u8, rev: u8) {
+    H_PROTO_VER = rev;
+}
+
+pub fn jvsio_client_function_check_received(_address: u8, _data: &[u8], _base: u8, _len: u8) {
+    H_FUNC_CHECK_COUNT = H_FUNC_CHECK_COUNT +% 1u8;
+}
+
+pub fn jvsio_client_synced(players: u8, coin_state: u8, sw_state0: &[u8], sw_state1: &[u8]) {
+    H_SYNCED_COUNT = H_SYNCED_COUNT +% 1u8;
+    H_SYNCED_PLAYERS = players;
+    H_SYNCED_COIN = coin_state;
+    for i in 0u16..4u16 {
+        H_SYNCED_SW0[i] = sw_state0[i];
+        H_SYNCED_SW1[i] = sw_state1[i];
+    }
+}

@@ -1,0 +1,286 @@
+// Copyright 2026 Takashi Toyoshima <toyoshim@gmail.com>. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+use jvsio_client::*;
+use jvsio_host::*;
+use jvsio_types::*;
+
+fn push_escaped(c: u8) {
+    if c == K_SYNC || c == K_MARKER {
+        host_in_push(K_MARKER);
+        host_in_push(c -% 1u8);
+    } else {
+        host_in_push(c);
+    }
+}
+
+fn send_node_response(payload: &[u8]) {
+    let sz: u8 = payload.len() as u8;
+    let mut sum: u8 = K_HOST_ADDRESS +% (sz +% 1u8);
+    host_in_push(K_SYNC);
+    push_escaped(K_HOST_ADDRESS);
+    push_escaped(sz +% 1u8);
+    for i in 0u8..sz {
+        let b: u8 = payload[i as u16];
+        sum = sum +% b;
+        push_escaped(b);
+    }
+    push_escaped(sum);
+}
+
+fn expect_host_packet(addr: u8, cmd: u8) {
+    assert!(H_OUT_LEN >= 5u16);
+    assert!(H_OUT_BUF[0] == K_SYNC);
+    assert!(H_OUT_BUF[1] == addr);
+    assert!(H_OUT_BUF[3] == cmd);
+    let mut sum: u8 = 0u8;
+    let end: u16 = H_OUT_LEN -% 1u16;
+    for i in 1u16..end {
+        sum = sum +% H_OUT_BUF[i];
+    }
+    assert!(sum == H_OUT_BUF[end]);
+    H_OUT_LEN = 0u16;
+}
+
+fn run_single_device_handshake(start_tick: u32) {
+    host_mock_reset();
+    H_TICK = start_tick;
+    jvsio_host_init();
+
+    // Disconnected -> Connected
+    H_CONNECTED = true;
+    assert!(!jvsio_host_run());
+
+    // Wait > 500ms -> Reset
+    H_TICK = H_TICK +% 501u32;
+    assert!(!jvsio_host_run()); // Connected -> Reset
+    assert!(!jvsio_host_run()); // Reset -> ResetWaitInterval
+    expect_host_packet(K_BROADCAST_ADDRESS, K_CMD_RESET);
+
+    // Wait > 500ms -> Reset2
+    H_TICK = H_TICK +% 501u32;
+    assert!(!jvsio_host_run()); // ResetWaitInterval -> Reset2
+    assert!(!jvsio_host_run()); // Reset2 -> Address
+    expect_host_packet(K_BROADCAST_ADDRESS, K_CMD_RESET);
+
+    // Address(1)
+    assert!(!jvsio_host_run()); // Address -> AddressWaitResponse
+    assert!(H_OUT_BUF[4] == 1u8);
+    expect_host_packet(K_BROADCAST_ADDRESS, K_CMD_ADDRESS_SET);
+
+    let ok_addr: [u8; 2] = [0x01u8, K_REPORT_OK];
+    send_node_response(&ok_addr);
+    assert!(!jvsio_host_run()); // AddressWaitResponse -> ReadyCheck
+
+    // Sense ready -> RequestIoId
+    H_SENSE_READY = true;
+    assert!(!jvsio_host_run()); // ReadyCheck -> RequestIoId
+    assert!(!jvsio_host_run()); // RequestIoId -> WaitIoIdResponse
+    expect_host_packet(1u8, K_CMD_IO_ID);
+
+    let io_id_resp: [u8; 6] = [0x01u8, K_REPORT_OK, b'I', b'O', b'N', 0x00u8];
+    send_node_response(&io_id_resp);
+    assert!(!jvsio_host_run()); // WaitIoIdResponse -> RequestCommandRev
+    assert!(H_IO_ID_COUNT == 1u8);
+    assert!(H_IO_ID_ADDR == 1u8);
+    assert!(H_IO_ID_LEN == 4u8);
+    assert!(H_IO_ID_FIRST == b'I');
+
+    // CommandRev
+    assert!(!jvsio_host_run()); // RequestCommandRev -> WaitCommandRevResponse
+    expect_host_packet(1u8, K_CMD_COMMAND_REV);
+    let rev_resp: [u8; 3] = [0x01u8, K_REPORT_OK, 0x13u8];
+    send_node_response(&rev_resp);
+    assert!(!jvsio_host_run()); // WaitCommandRevResponse -> RequestJvRev
+    assert!(H_CMD_REV_ADDR == 1u8 && H_CMD_REV == 0x13u8);
+
+    // JvRev
+    assert!(!jvsio_host_run()); // RequestJvRev -> WaitJvRevResponse
+    expect_host_packet(1u8, K_CMD_JV_REV);
+    let jv_resp: [u8; 3] = [0x01u8, K_REPORT_OK, 0x30u8];
+    send_node_response(&jv_resp);
+    assert!(!jvsio_host_run()); // WaitJvRevResponse -> RequestProtocolVer
+    assert!(H_JV_REV == 0x30u8);
+
+    // ProtocolVer
+    assert!(!jvsio_host_run()); // RequestProtocolVer -> WaitProtocolVerResponse
+    expect_host_packet(1u8, K_CMD_PROTOCOL_VER);
+    let proto_resp: [u8; 3] = [0x01u8, K_REPORT_OK, 0x10u8];
+    send_node_response(&proto_resp);
+    assert!(!jvsio_host_run()); // WaitProtocolVerResponse -> RequestFunctionCheck
+    assert!(H_PROTO_VER == 0x10u8);
+
+    // FunctionCheck: 2 players, 16 buttons, 2 coin slots
+    assert!(!jvsio_host_run()); // RequestFunctionCheck -> WaitFunctionCheckResponse
+    expect_host_packet(1u8, K_CMD_FUNCTION_CHECK);
+    let func_resp: [u8; 11] = [
+        0x01u8, K_REPORT_OK,
+        0x01u8, 0x02u8, 0x10u8, 0x00u8, // SW: 2p, 16btn
+        0x02u8, 0x02u8, 0x00u8, 0x00u8, // Coin: 2 slots
+        0x00u8,
+    ];
+    send_node_response(&func_resp);
+    assert!(!jvsio_host_run()); // WaitFunctionCheckResponse -> Ready
+    assert!(H_FUNC_CHECK_COUNT == 1u8);
+
+    // Ready!
+    assert!(jvsio_host_run());
+}
+
+#[test]
+fn test_compile_and_link() {
+    host_mock_reset();
+    jvsio_host_init();
+    assert!(!jvsio_host_run());
+}
+
+#[test]
+fn test_full_enumeration_and_ready() {
+    run_single_device_handshake(0u32);
+}
+
+#[test]
+fn test_tick_wraparound() {
+    run_single_device_handshake(0xFFFF_FE00u32);
+}
+
+#[test]
+fn test_sync_sw_and_coin_sub() {
+    run_single_device_handshake(100u32);
+
+    jvsio_host_sync();
+    assert!(!jvsio_host_run()); // RequestSync -> WaitSyncResponse
+    assert!(H_OUT_BUF[3] == K_CMD_SW_INPUT);
+    assert!(H_OUT_BUF[4] == 2u8); // 2 players
+    assert!(H_OUT_BUF[5] == 2u8); // 2 bytes/player
+    assert!(H_OUT_BUF[6] == K_CMD_COIN_INPUT);
+    assert!(H_OUT_BUF[7] == 2u8); // 2 coin slots
+    expect_host_packet(1u8, K_CMD_SW_INPUT);
+
+    // Response: status=1, sw_rep=1, test=0x80, p1=(0xAA, 0x55), p2=(0x12, 0x34),
+    //           coin_rep=1, coin1=0x0001 (triggers coin sub!), coin2=0x0000
+    let sync_resp: [u8; 12] = [
+        0x01u8, K_REPORT_OK,
+        0x80u8, 0xAAu8, 0x55u8, 0x12u8, 0x34u8,
+        K_REPORT_OK, 0x00u8, 0x01u8, 0x00u8, 0x00u8,
+    ];
+    send_node_response(&sync_resp);
+    assert!(!jvsio_host_run()); // WaitSyncResponse -> sends CoinSub -> WaitCoinSyncResponse
+    assert!(H_OUT_BUF[4] == 1u8); // slot 1
+    assert!(H_OUT_BUF[6] == 1u8); // sub 1
+    expect_host_packet(1u8, K_CMD_COIN_SUB);
+    assert!(H_SYNCED_COUNT == 0u8);
+
+    // CoinSub response -> Ready + synced callback
+    let coin_ok: [u8; 2] = [0x01u8, K_REPORT_OK];
+    send_node_response(&coin_ok);
+    assert!(!jvsio_host_run()); // WaitCoinSyncResponse -> Ready
+    assert!(H_SYNCED_COUNT == 1u8);
+    assert!(H_SYNCED_PLAYERS == 2u8);
+    assert!(H_SYNCED_COIN == (0x80u8 | 0x01u8));
+    assert!(H_SYNCED_SW0[0] == 0xAAu8 && H_SYNCED_SW1[0] == 0x55u8);
+    assert!(H_SYNCED_SW0[1] == 0x12u8 && H_SYNCED_SW1[1] == 0x34u8);
+    assert!(jvsio_host_run());
+}
+
+#[test]
+fn test_multi_device_enumeration() {
+    host_mock_reset();
+    jvsio_host_init();
+    H_CONNECTED = true;
+    assert!(!jvsio_host_run());
+    H_TICK = H_TICK +% 501u32;
+    assert!(!jvsio_host_run());
+    assert!(!jvsio_host_run());
+    expect_host_packet(K_BROADCAST_ADDRESS, K_CMD_RESET);
+    H_TICK = H_TICK +% 501u32;
+    assert!(!jvsio_host_run());
+    assert!(!jvsio_host_run());
+    expect_host_packet(K_BROADCAST_ADDRESS, K_CMD_RESET);
+
+    // Assign address 1
+    assert!(!jvsio_host_run());
+    assert!(H_OUT_BUF[4] == 1u8);
+    expect_host_packet(K_BROADCAST_ADDRESS, K_CMD_ADDRESS_SET);
+    let ok_addr: [u8; 2] = [0x01u8, K_REPORT_OK];
+    send_node_response(&ok_addr);
+    assert!(!jvsio_host_run()); // -> ReadyCheck
+
+    // Sense still NOT ready after >2ms -> assign address 2
+    H_SENSE_READY = false;
+    H_TICK = H_TICK +% 3u32;
+    assert!(!jvsio_host_run()); // ReadyCheck -> Address
+    assert!(!jvsio_host_run()); // Address -> AddressWaitResponse (addr 2)
+    assert!(H_OUT_BUF[4] == 2u8);
+    expect_host_packet(K_BROADCAST_ADDRESS, K_CMD_ADDRESS_SET);
+    send_node_response(&ok_addr);
+    assert!(!jvsio_host_run()); // -> ReadyCheck
+
+    // Now sense is ready -> enumerate device 1 then device 2
+    H_SENSE_READY = true;
+    assert!(!jvsio_host_run()); // ReadyCheck -> RequestIoId(1)
+
+    let io_id: [u8; 4] = [0x01u8, K_REPORT_OK, b'A', 0x00u8];
+    let rev: [u8; 3] = [0x01u8, K_REPORT_OK, 0x13u8];
+    let func: [u8; 7] = [0x01u8, K_REPORT_OK, 0x01u8, 0x01u8, 0x08u8, 0x00u8, 0x00u8];
+
+    for dev in 1u8..3u8 {
+        assert!(!jvsio_host_run());
+        expect_host_packet(dev, K_CMD_IO_ID);
+        send_node_response(&io_id);
+        assert!(!jvsio_host_run());
+
+        assert!(!jvsio_host_run());
+        expect_host_packet(dev, K_CMD_COMMAND_REV);
+        send_node_response(&rev);
+        assert!(!jvsio_host_run());
+
+        assert!(!jvsio_host_run());
+        expect_host_packet(dev, K_CMD_JV_REV);
+        send_node_response(&rev);
+        assert!(!jvsio_host_run());
+
+        assert!(!jvsio_host_run());
+        expect_host_packet(dev, K_CMD_PROTOCOL_VER);
+        send_node_response(&rev);
+        assert!(!jvsio_host_run());
+
+        assert!(!jvsio_host_run());
+        expect_host_packet(dev, K_CMD_FUNCTION_CHECK);
+        send_node_response(&func);
+        assert!(!jvsio_host_run());
+    }
+
+    assert!(H_IO_ID_COUNT == 2u8);
+    assert!(H_FUNC_CHECK_COUNT == 2u8);
+    assert!(jvsio_host_run());
+}
+
+#[test]
+fn test_response_timeout_and_disconnect() {
+    host_mock_reset();
+    jvsio_host_init();
+    H_CONNECTED = true;
+    assert!(!jvsio_host_run());
+    H_TICK = H_TICK +% 501u32;
+    assert!(!jvsio_host_run());
+    assert!(!jvsio_host_run());
+    H_OUT_LEN = 0u16;
+    H_TICK = H_TICK +% 501u32;
+    assert!(!jvsio_host_run());
+    assert!(!jvsio_host_run());
+    H_OUT_LEN = 0u16;
+
+    // Send Address(1), then time out (>100ms with no response)
+    assert!(!jvsio_host_run());
+    expect_host_packet(K_BROADCAST_ADDRESS, K_CMD_ADDRESS_SET);
+    H_TICK = H_TICK +% 101u32;
+    assert!(!jvsio_host_run()); // AddressWaitResponse -> Timeout
+    assert!(!jvsio_host_run()); // Timeout -> Disconnected
+
+    // Disconnect clears ready state
+    run_single_device_handshake(2000u32);
+    H_CONNECTED = false;
+    assert!(!jvsio_host_run());
+}

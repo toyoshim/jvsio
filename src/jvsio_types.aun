@@ -1,0 +1,63 @@
+// Copyright 2026 Takashi Toyoshima <toyoshim@gmail.com>. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+// JVSIO command codes
+pub const K_CMD_RESET: u8 = 0xF0u8;        // mandatory
+pub const K_CMD_ADDRESS_SET: u8 = 0xF1u8;  // mandatory
+
+pub const K_CMD_IO_ID: u8 = 0x10u8;           // mandatory
+pub const K_CMD_COMMAND_REV: u8 = 0x11u8;     // mandatory
+pub const K_CMD_JV_REV: u8 = 0x12u8;          // mandatory
+pub const K_CMD_PROTOCOL_VER: u8 = 0x13u8;    // mandatory
+pub const K_CMD_FUNCTION_CHECK: u8 = 0x14u8;  // mandatory
+pub const K_CMD_MAIN_ID: u8 = 0x15u8;
+
+pub const K_CMD_SW_INPUT: u8 = 0x20u8;
+pub const K_CMD_COIN_INPUT: u8 = 0x21u8;
+pub const K_CMD_ANALOG_INPUT: u8 = 0x22u8;
+pub const K_CMD_ROTARY_INPUT: u8 = 0x23u8;
+pub const K_CMD_KEY_CODE_INPUT: u8 = 0x24u8;
+pub const K_CMD_SCREEN_POSITION_INPUT: u8 = 0x25u8;
+
+pub const K_CMD_RETRY: u8 = 0x2Fu8;  // mandatory
+
+pub const K_CMD_COIN_SUB: u8 = 0x30u8;
+pub const K_CMD_DRIVER_OUTPUT: u8 = 0x32u8;
+pub const K_CMD_ANALOG_OUTPUT: u8 = 0x33u8;
+pub const K_CMD_CHARACTER_OUTPUT: u8 = 0x34u8;
+pub const K_CMD_COIN_ADD: u8 = 0x35u8;
+
+pub const K_CMD_NAMCO: u8 = 0x70u8;  // vendor specific
+
+// JVS Dash
+pub const K_CMD_COMM_SUP: u8 = 0xD0u8;
+pub const K_CMD_COMM_CHG: u8 = 0xF2u8;
+
+// Report status codes
+pub const K_REPORT_OK: u8 = 0x01u8;
+pub const K_REPORT_PARAM_ERROR_NO_RESPONSE: u8 = 0x02u8;
+pub const K_REPORT_PARAM_ERROR_IGNORED: u8 = 0x03u8;
+pub const K_REPORT_BUSY: u8 = 0x04u8;
+
+// Packet framing constants
+pub const K_HOST_ADDRESS: u8 = 0x00u8;
+pub const K_BROADCAST_ADDRESS: u8 = 0xFFu8;
+pub const K_MARKER: u8 = 0xD0u8;
+pub const K_SYNC: u8 = 0xE0u8;
+
+pub enum JvsCommSupMode : u8 {
+    Mode115200 = 0,
+    Mode1M = 1,
+    Mode3M = 2,
+}
+
+pub static mut JVS_TX_DATA: [u8; 256] = [0u8; 256];
+pub static mut JVS_TX_REPORT_SIZE: u8 = 0u8;
+
+pub fn jvsio_node_push_report(report: u8) {
+    if JVS_TX_REPORT_SIZE < 253u8 {
+        JVS_TX_DATA[(3u8 +% JVS_TX_REPORT_SIZE) as u16] = report;
+        JVS_TX_REPORT_SIZE = JVS_TX_REPORT_SIZE +% 1u8;
+    }
+}
