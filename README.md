@@ -24,15 +24,15 @@ Compiled for CH559 (MCS-51) with identical minimal harnesses (`aun build --relea
 
 | Target | C (SDCC 4.5.0) | Aun | Delta |
 | :--- | ---: | ---: | ---: |
-| `jvsio_node` (linked `.bin`) | 3,877 B | 3,382 B | **-495 B (-12.8%)** |
-| `jvsio_host` (linked `.bin`) | 6,272 B | 5,209 B | **-1,063 B (-16.9%)** |
+| `jvsio_node` (linked `.bin`) | 3,877 B | 3,311 B | **-566 B (-14.6%)** |
+| `jvsio_host` (linked `.bin`) | 6,272 B | 5,136 B | **-1,136 B (-18.1%)** |
 
 #### CPU Performance (`sim559` cycles)
 
 | Workload | C (SDCC 4.5.0) | Aun | Speedup |
 | :--- | ---: | ---: | ---: |
-| `jvsio_node`: AddressSet + 100× speculative frames (`SW` + `Coin` + `Analog`) | 1,024,692 cycles | 999,072 cycles | **1.03x faster (-2.5%)** |
-| `jvsio_host`: Full enumeration + 50× `sync` (`SW` + `Coin` + `CoinSub`) | 538,338 cycles | 467,461 cycles | **1.15x faster (-13.2%)** |
+| `jvsio_node`: AddressSet + 100× speculative frames (`SW` + `Coin` + `Analog`) | 1,024,692 cycles | 964,378 cycles | **1.06x faster (-5.9%)** |
+| `jvsio_host`: Full enumeration + 50× `sync` (`SW` + `Coin` + `CoinSub`) | 538,338 cycles | 446,863 cycles | **1.20x faster (-17.0%)** |
 
 ## Build & Test
 
